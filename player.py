@@ -7,37 +7,98 @@ Design notes
 * All OpenCV GUI calls (imshow / namedWindow / destroyWindow) happen on the MAIN
   thread through `MemePlayer.pump()`, which is safe on Windows, Linux and macOS
   and keeps the webcam monitor window alive while a clip plays.
-* Playback chain: ffpyplayer (audio-clock sync) -> OpenCV video-only (wall-clock
-  sync) -> text card. The chain is used if a clip fails or a folder is empty.
+* Audio runs in an isolated ffpyplayer process with an optional ffplay fallback;
+  OpenCV owns video display and remains independent of media backend failures.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import random
-import importlib
-import math
+import shutil
+import struct
+import subprocess
+import sys
 import threading
 import time
+import traceback
+from queue import Empty, Queue
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import cv2  
 import numpy as np 
 
 import config
 
-try:
-    MediaPlayer = importlib.import_module("ffpyplayer.player").MediaPlayer
 
-    try:
-        importlib.import_module("ffpyplayer.tools").set_loglevel("quiet")
-    except Exception:  # noqa: BLE001 - log level is cosmetic only
-        pass
-    HAS_FFPYPLAYER = True
-except Exception as _exc:  # noqa: BLE001
-    MediaPlayer = None  # type: ignore[assignment]
-    HAS_FFPYPLAYER = False
-    print(f"[player] ffpyplayer unavailable ({_exc}); clips will play WITHOUT audio.")
+def _find_ffplay() -> Optional[str]:
+    candidates = (
+        shutil.which("ffplay"),
+        shutil.which("ffplay.exe"),
+        str(Path(sys.prefix) / "Library" / "bin" / "ffplay.exe"),
+    )
+    return next(
+        (
+            candidate
+            for candidate in candidates
+            if candidate and Path(candidate).is_file()
+        ),
+        None,
+    )
+
+
+FFPLAY_EXECUTABLE = _find_ffplay()
+try:
+    FFPYPLAYER_AVAILABLE = importlib.util.find_spec("ffpyplayer") is not None
+except (ImportError, ValueError):
+    FFPYPLAYER_AVAILABLE = False
+
+_FFPYPLAYER_AUDIO_SCRIPT = r"""
+import sys
+import time
+import traceback
+from threading import Event
+from ffpyplayer.player import MediaPlayer
+
+audio_error = Event()
+
+def on_event(selector, value):
+    if selector in ("audio:error", "read:error"):
+        print(f"ffpyplayer {selector}: {value}", file=sys.stderr, flush=True)
+        print("AUDIO_ERROR", flush=True)
+        audio_error.set()
+
+media = None
+try:
+    media = MediaPlayer(
+        sys.argv[1],
+        callback=on_event,
+        ff_opts={"paused": True, "sync": "audio", "framedrop": True, "autoexit": True},
+    )
+    media.set_volume(float(sys.argv[2]))
+    print("FFPY_READY", flush=True)
+    if sys.stdin.readline().strip() != "PLAY":
+        sys.exit(0)
+    media.set_pause(False)
+    while not audio_error.is_set():
+        frame, delay = media.get_frame()
+        if delay == "eof":
+            break
+        if frame is None:
+            time.sleep(0.01)
+        elif isinstance(delay, (int, float)) and delay > 0:
+            time.sleep(min(float(delay), 0.05))
+    if audio_error.is_set():
+        sys.exit(2)
+except Exception:
+    traceback.print_exc()
+    print("PLAYER_ERROR", flush=True)
+    sys.exit(1)
+finally:
+    if media is not None:
+        media.close_player()
+"""
 
 _last_pick: Dict[str, str] = {}
 
@@ -86,6 +147,54 @@ def pick_priority_meme(state: str, priority: int) -> Optional[Path]:
     )
 
 
+def has_mp4_audio_stream(path: Path) -> Optional[bool]:
+    """Inspect MP4 track handlers; None means the container could not be inspected."""
+    try:
+        with path.open("rb") as media_file:
+            media_file.seek(0, 2)
+            file_size = media_file.tell()
+            containers = {b"moov", b"trak", b"mdia"}
+
+            def contains_audio(start: int, end: int) -> bool:
+                position = start
+                while position + 8 <= end:
+                    media_file.seek(position)
+                    header = media_file.read(8)
+                    if len(header) != 8:
+                        return False
+                    box_size, box_type = struct.unpack(">I4s", header)
+                    header_size = 8
+                    if box_size == 1:
+                        extended_size = media_file.read(8)
+                        if len(extended_size) != 8:
+                            return False
+                        box_size = struct.unpack(">Q", extended_size)[0]
+                        header_size = 16
+                    elif box_size == 0:
+                        box_size = end - position
+
+                    box_end = position + box_size
+                    if box_size < header_size or box_end > end:
+                        return False
+                    payload_start = position + header_size
+
+                    if box_type == b"hdlr":
+                        media_file.seek(payload_start)
+                        handler = media_file.read(12)
+                        if len(handler) == 12 and handler[8:12] == b"soun":
+                            return True
+                    elif box_type in containers and contains_audio(
+                        payload_start, box_end
+                    ):
+                        return True
+                    position = box_end
+                return False
+
+            return contains_audio(0, file_size)
+    except OSError:
+        return None
+
+
 class MemePlayer:
     """Non-blocking meme player. Call `play()` to start and `pump()` every main-loop tick."""
 
@@ -94,10 +203,13 @@ class MemePlayer:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._resource_lock = threading.Lock()
-        self._audio_player: Optional[Any] = None
+        self._audio_process: Optional[subprocess.Popen] = None
+        self._audio_status: Optional[Queue] = None
+        self._audio_backend: Optional[str] = None
         self._video_cap: Optional[cv2.VideoCapture] = None
         self._frame: Optional[np.ndarray] = None
         self._done = False
+        self._playback_ok = False
         self._active = False          # touched only from the main thread
         self._window_open = False
         self._tick = 0
@@ -121,6 +233,7 @@ class MemePlayer:
         with self._lock:
             self._frame = None
             self._done = False
+            self._playback_ok = False
         self._tick = 0
         self._started = time.monotonic()
         self._meta = {
@@ -132,7 +245,12 @@ class MemePlayer:
         self._thread = threading.Thread(
             target=self._worker, args=(state, path, self._stop), daemon=True
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            traceback.print_exc()
+            with self._lock:
+                self._done = True
         return True
 
     def pump(self) -> Optional[Dict[str, object]]:
@@ -157,7 +275,7 @@ class MemePlayer:
     def stop(self) -> None:
         """Abort playback and release both media resources and the popup window."""
         self._stop.set()
-        if self._thread is not None:
+        if self._thread is not None and self._thread.ident is not None:
             self._thread.join(timeout=2.0)
         self._close_resources()
         if self._thread is not None and self._thread.is_alive():
@@ -199,24 +317,49 @@ class MemePlayer:
         self._window_open = False
 
     def _close_resources(self) -> None:
+        self._close_audio_process()
         with self._resource_lock:
-            player = self._audio_player
             cap = self._video_cap
-            self._audio_player = None
             self._video_cap = None
-        if player is not None:
-            try:
-                player.close_player()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[player] audio cleanup error: {exc}")
         if cap is not None:
             try:
                 cap.release()
-            except cv2.error as exc:
-                print(f"[player] video cleanup error: {exc}")
+            except Exception:
+                traceback.print_exc()
+
+    def _close_audio_process(self) -> None:
+        with self._resource_lock:
+            process = self._audio_process
+            self._audio_process = None
+            self._audio_status = None
+            self._audio_backend = None
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=1.0)
+            except Exception:
+                traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except Exception:
+                traceback.print_exc()
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except Exception:
+                traceback.print_exc()
 
     def _finish(self) -> Dict[str, object]:
-        if self._thread is not None:
+        if self._thread is not None and self._thread.ident is not None:
             self._thread.join(timeout=2.0)
         self._close_resources()
         self._close_window()
@@ -226,28 +369,37 @@ class MemePlayer:
             "meme_filename": self._meta.get("meme_filename", ""),
             "duration_sec": time.monotonic() - self._started,
             "manual": bool(self._meta.get("manual", False)),
+            "playback_ok": self._playback_ok,
         }
 
     # ------------------------------------------------------------------ #
     # Worker thread (no GUI calls in here)
     # ------------------------------------------------------------------ #
     def _worker(self, state: str, path: Optional[Path], stop: threading.Event) -> None:
+        playback_ok = False
         try:
-            played = False
             if path is not None:
-                if HAS_FFPYPLAYER:
-                    played = self._run_ffpyplayer(path, stop)
-                if not played and not stop.is_set():
-                    if not self._warned_silent:
-                        print("[player] falling back to silent OpenCV playback.")
-                        self._warned_silent = True
+                try:
                     played = self._run_opencv(path, stop)
-            if not played and not stop.is_set():
-                self._run_card(state, stop)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[player] playback error: {exc}")
+                except Exception:
+                    traceback.print_exc()
+                    self._close_resources()
+                    played = False
+                if not played and not stop.is_set():
+                    print(f"[player] skipping unreadable clip: {path.name}")
+                playback_ok = played
+            elif not stop.is_set():
+                try:
+                    self._run_card(state, stop)
+                    playback_ok = True
+                except Exception:
+                    traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
         finally:
+            self._close_resources()
             with self._lock:
+                self._playback_ok = playback_ok
                 self._done = True
 
     def _publish(self, frame_bgr: np.ndarray) -> None:
@@ -261,89 +413,169 @@ class MemePlayer:
         with self._lock:
             self._frame = frame_bgr
 
-    def _run_ffpyplayer(self, path: Path, stop: threading.Event) -> bool:
-        """Audio-clock-synced playback. ffpyplayer reports how long to wait before each
-        frame is due relative to the audio clock, so video cannot drift from audio."""
+    @staticmethod
+    def _read_audio_status(stream, statuses: Queue) -> None:
         try:
-            player = MediaPlayer(str(path), ff_opts={"sync": "audio", "framedrop": True})
-        except Exception:  # noqa: BLE001 - retry without options
-            try:
-                player = MediaPlayer(str(path))
-            except Exception as exc:  # noqa: BLE001
-                print(f"[player] ffpyplayer could not open {path.name}: {exc}")
-                return False
+            for line in stream:
+                statuses.put(line.strip())
+        except Exception:
+            if not getattr(stream, "closed", False):
+                traceback.print_exc()
 
+    def _start_ffpyplayer(self, path: Path, stop: threading.Event) -> bool:
+        if not FFPYPLAYER_AVAILABLE or stop.is_set():
+            return False
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                _FFPYPLAYER_AUDIO_SCRIPT,
+                str(path),
+                str(float(config.MEME_VOLUME)),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        statuses: Queue = Queue()
         with self._resource_lock:
-            self._audio_player = player
-        try:
-            player.set_volume(float(config.MEME_VOLUME))
-        except Exception:  # noqa: BLE001
-            pass
+            self._audio_process = process
+            self._audio_status = statuses
+            self._audio_backend = "ffpyplayer"
+        if process.stdout is not None:
+            threading.Thread(
+                target=self._read_audio_status,
+                args=(process.stdout, statuses),
+                daemon=True,
+            ).start()
 
-        shown = 0
-        t0 = time.monotonic()
-        duration_sec = 0.0
         try:
-            metadata = player.get_metadata()
-            if isinstance(metadata, dict):
-                duration_sec = float(metadata.get("duration", 0.0) or 0.0)
-        except Exception:  # noqa: BLE001 - duration metadata is optional
-            pass
-        if not math.isfinite(duration_sec) or duration_sec <= 0.0:
+            status = statuses.get(timeout=2.0)
+        except Empty:
+            print(f"[player] ffpyplayer did not initialize audio for {path.name}.")
+            self._close_audio_process()
+            return False
+        if status != "FFPY_READY":
+            print(f"[player] ffpyplayer audio failed for {path.name}: {status}")
+            self._close_audio_process()
+            return False
+        if process.stdin is None:
+            print(f"[player] ffpyplayer audio control unavailable for {path.name}.")
+            self._close_audio_process()
+            return False
+        process.stdin.write("PLAY\n")
+        process.stdin.flush()
+        print(f"[player] ffpyplayer audio started: {path.name}")
+        return True
+
+    def _start_ffplay(
+        self, path: Path, stop: threading.Event, seek_sec: float = 0.0
+    ) -> bool:
+        """Start fallback audio playback in an isolated ffplay process."""
+        if FFPLAY_EXECUTABLE is None or stop.is_set():
+            return False
+        command = [
+            FFPLAY_EXECUTABLE,
+            "-nodisp",
+            "-vn",
+            "-autoexit",
+            "-loglevel",
+            "error",
+            "-volume",
+            str(max(0, min(100, round(float(config.MEME_VOLUME) * 100)))),
+        ]
+        if seek_sec > 0.0:
+            command.extend(("-ss", f"{seek_sec:.3f}"))
+        command.append(str(path))
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        with self._resource_lock:
+            self._audio_process = process
+            self._audio_status = None
+            self._audio_backend = "ffplay"
+        print(f"[player] ffplay fallback audio started: {path.name}")
+        return True
+
+    def _start_audio(self, path: Path, stop: threading.Event) -> None:
+        if FFPYPLAYER_AVAILABLE:
             try:
-                cap = cv2.VideoCapture(str(path))
+                if self._start_ffpyplayer(path, stop):
+                    return
+            except Exception:
+                traceback.print_exc()
+                self._close_audio_process()
+            print(f"[player] ffpyplayer audio unavailable for {path.name}.")
+        if FFPLAY_EXECUTABLE is not None:
+            try:
+                if self._start_ffplay(path, stop):
+                    return
+            except Exception:
+                traceback.print_exc()
+                self._close_audio_process()
+        if not self._warned_silent:
+            print(f"[player] no working audio backend for {path.name}; video is silent.")
+            self._warned_silent = True
+
+    def _check_audio(
+        self, path: Path, stop: threading.Event, elapsed: float, duration_sec: float
+    ) -> None:
+        with self._resource_lock:
+            process = self._audio_process
+            backend = self._audio_backend
+            statuses = self._audio_status
+        if process is None or backend is None:
+            return
+
+        failure = None
+        if statuses is not None:
+            while True:
                 try:
-                    fps = cap.get(cv2.CAP_PROP_FPS)
-                    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-                    if (
-                        cap.isOpened()
-                        and math.isfinite(fps)
-                        and fps > 0.0
-                        and math.isfinite(frame_count)
-                        and frame_count > 0.0
-                    ):
-                        duration_sec = frame_count / fps
-                finally:
-                    cap.release()
-            except cv2.error as exc:
-                print(f"[player] duration metadata unavailable for {path.name}: {exc}")
-        try:
-            while not stop.is_set():
-                elapsed = time.monotonic() - t0
-                if elapsed >= config.MEME_MAX_SEC:
+                    status = statuses.get_nowait()
+                except Empty:
                     break
-                if duration_sec > 0.0 and elapsed >= duration_sec:
+                if status in ("AUDIO_ERROR", "PLAYER_ERROR"):
+                    failure = status
                     break
-                frame, val = player.get_frame()
-                if val == "eof":
-                    break
-                if frame is None:
-                    if shown == 0 and elapsed > config.MEME_OPEN_TIMEOUT_SEC:
-                        break
-                    time.sleep(0.01)
-                    continue
-                img, _pts = frame
-                # val = seconds until this frame is due on the audio clock
-                if isinstance(val, (int, float)) and val > 0:
-                    remaining = config.MEME_MAX_SEC - (time.monotonic() - t0)
-                    if duration_sec > 0.0:
-                        remaining = min(
-                            remaining, duration_sec - (time.monotonic() - t0)
-                        )
-                    stop.wait(max(0.0, min(float(val), 1.0, remaining)))
-                if stop.is_set() or (
-                    duration_sec > 0.0 and time.monotonic() - t0 >= duration_sec
-                ):
-                    break
-                w, h = (int(v) for v in img.get_size())
-                buf = np.frombuffer(img.to_bytearray()[0], dtype=np.uint8)
-                if buf.size != w * h * 3:
-                    continue
-                self._publish(cv2.cvtColor(buf.reshape(h, w, 3), cv2.COLOR_RGB2BGR))
-                shown += 1
-        finally:
-            self._close_resources()
-        return shown > 0
+
+        return_code = process.poll()
+        if failure is None and return_code is not None and return_code != 0:
+            failure = f"process exited with code {return_code}"
+        if (
+            failure is None
+            and backend == "ffpyplayer"
+            and return_code == 0
+            and duration_sec > 0.0
+            and elapsed < duration_sec - max(0.5, duration_sec * 0.05)
+        ):
+            failure = "audio process ended before the video"
+        if failure is None:
+            if return_code is not None:
+                self._close_audio_process()
+            return
+
+        print(f"[player] {backend} audio failed for {path.name}: {failure}")
+        self._close_audio_process()
+        if backend == "ffpyplayer" and FFPLAY_EXECUTABLE is not None:
+            try:
+                self._start_ffplay(path, stop, seek_sec=elapsed)
+                return
+            except Exception:
+                traceback.print_exc()
+                self._close_audio_process()
+        if not self._warned_silent:
+            print(
+                f"[player] audio fallback unavailable for {path.name}; "
+                "video continues silently."
+            )
+            self._warned_silent = True
 
     def _run_opencv(self, path: Path, stop: threading.Event) -> bool:
         """Video-only fallback, paced against the wall clock using the clip's FPS.
@@ -359,6 +591,18 @@ class MemePlayer:
             fps = 30.0
         frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         duration_sec = frame_count / fps if frame_count > 0 else 0.0
+        audio_stream = has_mp4_audio_stream(path)
+        if audio_stream is False:
+            print(f"[player] no audio stream in {path.name}; playing video only.")
+        elif float(config.MEME_VOLUME) <= 0.0:
+            print(f"[player] MEME_VOLUME is zero; audio is muted for {path.name}.")
+        else:
+            if audio_stream is None:
+                print(
+                    f"[player] could not verify audio stream in {path.name}; "
+                    "checking audio backends."
+                )
+            self._start_audio(path, stop)
         frame_dur = 1.0 / fps
         t0 = time.perf_counter()
         idx = 0
@@ -370,6 +614,7 @@ class MemePlayer:
                     break
                 if duration_sec > 0.0 and elapsed >= duration_sec:
                     break
+                self._check_audio(path, stop, elapsed, duration_sec)
                 ok, frame = cap.read()
                 if not ok:
                     break

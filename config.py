@@ -67,13 +67,13 @@ PHONE_TRIGGER_SEC = 2.0           # phone must be visible this long before a mem
 INTRUDER_TRIGGER_SEC = 1.5        # extra person must be present this long before a meme fires
 INTRUDER_AREA_RATIO = 1.45        # lone person box expansion that may indicate a merged intruder
 BASELINE_CALIBRATION_SEC = 2.0    # sample solo-person boxes for this long
-COOLDOWN_SEC = 8.0                # minimum gap between the end of one meme and the next trigger
+COOLDOWN_SEC = 4.0                # minimum gap between the end of one meme and the next trigger
 LOSS_GRACE_SEC = 0.5              # tolerate brief missed detections without resetting timers
 INTRUDER_MIN_PERSONS = 2          # persons inside the ROI needed for an intruder alert
 PHONE_REQUIRES_PERSON = True      # a phone only counts if a person is also inside the ROI
 INTRUDER_LOOP_GAP_SEC = 1.0       # pause between repeats of intruder_meme_2
 INTRUDER_DEPART_GRACE_SEC = 1.25  # wait this long after the last intruder detection
-PHONE_SEQUENCE_GAP_SEC = 3.0      # pause between consecutive phone memes
+PHONE_SEQUENCE_GAP_SEC = 2.0      # pause between consecutive phone memes
 
 # --------------------------------------------------------------------------- #
 # Meme player

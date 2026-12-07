@@ -9,6 +9,11 @@ Keys (focus the 'Study Guard - Monitor' window):
 
 from __future__ import annotations
 
+import faulthandler
+import traceback
+
+faulthandler.enable()
+
 from collections import Counter
 from statistics import median
 import sys
@@ -457,8 +462,12 @@ def open_camera() -> cv2.VideoCapture:
 
 
 def start_meme(player: MemePlayer, state: str, manual: bool = False) -> bool:
-    path = pick_meme(state)
-    if not player.play(state, path, manual=manual):
+    try:
+        path = pick_meme(state)
+        if not player.play(state, path, manual=manual):
+            return False
+    except Exception:
+        traceback.print_exc()
         return False
     kind = "manual test" if manual else "triggered"
     print(f"[meme] {state} {kind}: {path.name if path else 'text card (no clips found)'}")
@@ -466,8 +475,12 @@ def start_meme(player: MemePlayer, state: str, manual: bool = False) -> bool:
 
 
 def start_sequence_meme(player: MemePlayer, state: str, priority: int) -> bool:
-    path = pick_priority_meme(state, priority)
-    if not player.play(state, path):
+    try:
+        path = pick_priority_meme(state, priority)
+        if not player.play(state, path):
+            return False
+    except Exception:
+        traceback.print_exc()
         return False
     print(
         f"[meme] {state} sequence {priority}: "
@@ -479,7 +492,7 @@ def start_sequence_meme(player: MemePlayer, state: str, priority: int) -> bool:
 # --------------------------------------------------------------------------- #
 # Main loop
 # --------------------------------------------------------------------------- #
-def main() -> int:
+def _run_main() -> int:
     config.ensure_dirs()
     detector = Detector()
     logger = DistractionLogger(config.LOG_FILE)
@@ -617,7 +630,9 @@ def main() -> int:
                                 sequence_index = 2
                                 start_sequence_meme(player, sequence_state, sequence_index)
                     elif sequence_phase == "loop":
-                        if now - last_intruder_seen_at >= config.INTRUDER_DEPART_GRACE_SEC:
+                        if not bool(event.get("playback_ok", True)):
+                            sequence_phase = "loop_failed"
+                        elif now - last_intruder_seen_at >= config.INTRUDER_DEPART_GRACE_SEC:
                             sequence_phase = "exit"
                             sequence_index = 3
                             start_sequence_meme(player, sequence_state, sequence_index)
@@ -658,7 +673,9 @@ def main() -> int:
                 departed = (
                     now - last_intruder_seen_at >= config.INTRUDER_DEPART_GRACE_SEC
                 )
-                if departed and sequence_phase in ("loop", "loop_wait", "depart_wait"):
+                if departed and sequence_phase in (
+                    "loop", "loop_wait", "depart_wait", "loop_failed"
+                ):
                     if player.is_playing:
                         player.stop()
                     sequence_phase = "exit"
@@ -703,11 +720,28 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        player.stop()
-        cap.release()
-        cv2.destroyAllWindows()
+        try:
+            player.stop()
+        except Exception:
+            traceback.print_exc()
+        try:
+            cap.release()
+        except Exception:
+            traceback.print_exc()
+        try:
+            cv2.destroyAllWindows()
+        except Exception:
+            traceback.print_exc()
         print("[study-guard] stopped.")
     return 0
+
+
+def main() -> int:
+    try:
+        return _run_main()
+    except Exception:
+        traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":
