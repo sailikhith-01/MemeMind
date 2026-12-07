@@ -1,4 +1,4 @@
-# Study Guard
+# MemeMind
 
 A local Python + OpenCV app that watches your desk through the webcam and, when you get
 distracted, pops up a short `.mp4` meme (with synced audio) on top of whatever you are doing.
@@ -34,9 +34,9 @@ study-guard/
    pip install -r requirements.txt
    ```
 
-   The first run downloads the model weights automatically. `yolo26n.pt` needs a recent
+   The first run downloads the model weights automatically. `yolo26s.pt` needs a recent
    Ultralytics release (`pip install -U ultralytics`). On older versions the app falls back to
-   `yolov8n.pt` on its own.
+   `yolov8s.pt` on its own.
 3. Add a few short `.mp4` clips (a few seconds each works best) to `assets/phone/` and
    `assets/intruder/`. The folders are created on first launch if they do not exist.
 4. Run:
@@ -53,6 +53,7 @@ Click the **Study Guard - Monitor** window first so it has keyboard focus.
 |-----|-------------------------------------------------|
 | `q` | Quit                                            |
 | `p` | Pause / resume monitoring (for breaks)          |
+| `b` | Recalibrate the solo-student baseline            |
 | `t` | Test a random phone meme                        |
 | `i` | Test a random intruder meme                     |
 
@@ -61,6 +62,11 @@ Click the **Study Guard - Monitor** window first so it has keyboard focus.
 - **State machine**: `FOCUSED`, `PHONE_DISTRACTION`, `INTRUDER_ALERT`. A condition must be held
   continuously (`PHONE_TRIGGER_SEC`, `INTRUDER_TRIGGER_SEC`) before it fires. An intruder takes
   priority over a phone. Detections may drop for up to `LOSS_GRACE_SEC` without resetting the timer.
+- **Intruder baseline**: the app samples solo-person boxes during its first two focused seconds.
+  More than one person in the ROI, or a single box reaching the top edge / expanding beyond
+  `INTRUDER_AREA_RATIO`, counts as an intruder. Press `b` to recalibrate while focused.
+- **Other objects**: detected COCO classes besides `person` and `cell phone` are shown as neutral
+  `THING` boxes and do not trigger distraction alerts.
 - **Cooldown and lock**: after a meme ends, nothing can fire for `COOLDOWN_SEC`. While a meme plays,
   detection is locked (`is_playing`), so clips never overlap or spam.
 - **Playback sync**: ffpyplayer decodes video and audio and reports how long to wait before each
@@ -75,22 +81,29 @@ Click the **Study Guard - Monitor** window first so it has keyboard focus.
 In `config.py`:
 
 ```python
-DESK_ROI = (0.15, 0.10, 0.85, 1.00)   # (x1, y1, x2, y2), fractions of the frame
+DESK_ROI = (0.0, 0.0, 1.0, 1.0)   # (x1, y1, x2, y2), fractions of the frame
 ```
 
-The yellow rectangle in the preview is the ROI. Grey boxes labelled "outside ROI" are ignored.
-Adjust the numbers until only your seat and desk area sits inside the rectangle, then restart.
-`ROI_MIN_OVERLAP` controls how much of a detection box must be inside the ROI to count.
+The default ROI covers the full camera frame. The yellow rectangle in the preview shows the ROI;
+grey boxes labelled "outside ROI" are ignored. Adjust the normalized coordinates to narrow the
+active area, then restart. `ROI_MIN_OVERLAP` controls how much of a detection box must be inside
+the ROI to count.
 
 ## Key settings (`config.py`)
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `CAMERA_WIDTH` / `CAMERA_HEIGHT` | `1920` / `1080` | Requested camera capture resolution |
+| `DISPLAY_MAX_WIDTH` | `1280` | Maximum preview-window width; its height follows the camera aspect ratio |
+| `DESK_ROI` | `(0.0, 0.0, 1.0, 1.0)` | Active detection area as normalized frame coordinates |
+| `NMS_IOU_THRESHOLD` | `0.65` | YOLO non-maximum-suppression IoU threshold |
 | `FRAME_SKIP` | `2` | Run YOLO on every Nth frame (raise it for slower CPUs) |
 | `INFER_IMGSZ` | `480` | Inference size; lower is faster |
-| `CONF_THRESHOLD` | `0.40` | Minimum detection confidence |
+| `CONF_THRESHOLD` | `0.30` | Minimum detection confidence |
 | `PHONE_TRIGGER_SEC` | `2.0` | Seconds a phone must be visible before firing |
 | `INTRUDER_TRIGGER_SEC` | `1.5` | Seconds an extra person must be present before firing |
+| `INTRUDER_AREA_RATIO` | `1.45` | Lone-person box expansion ratio for merged-intruder detection |
+| `BASELINE_CALIBRATION_SEC` | `2.0` | Solo-person calibration duration |
 | `COOLDOWN_SEC` | `8.0` | Minimum gap after a meme ends |
 | `INTRUDER_MIN_PERSONS` | `2` | People inside the ROI that count as an intruder |
 | `PHONE_REQUIRES_PERSON` | `True` | Ignore phones lying on an empty desk |
@@ -109,15 +122,16 @@ timestamp,state,meme_filename,duration_sec
 
 ## Troubleshooting
 
-- **No camera / black image**: change `CAMERA_INDEX` (try 1). On Windows you can edit
-  `cv2.VideoCapture(config.CAMERA_INDEX)` to `cv2.VideoCapture(config.CAMERA_INDEX, cv2.CAP_DSHOW)`.
+- **No camera / black image**: change `CAMERA_INDEX` (try 1). On Windows, DirectShow is used
+  for camera capture. Check the console for the actual negotiated resolution; the camera may
+  not support the requested `CAMERA_WIDTH` and `CAMERA_HEIGHT`.
   On macOS, allow camera access for your terminal or IDE.
 - **No sound**: check that `pip install ffpyplayer` succeeded and the clip has an audio track.
   The console prints a warning when the app falls back to silent playback.
 - **Meme window not on top**: `WND_PROP_TOPMOST` requires OpenCV 4.5 or newer and a window
   backend that supports it (Windows works best; some Linux and macOS setups ignore it).
   Upgrade with `pip install -U opencv-python`.
-- **Low FPS**: increase `FRAME_SKIP` (3 or 4), lower `INFER_IMGSZ` (320 or 416), or set the
-  camera resolution lower in `config.py`.
+- **Low FPS**: increase `FRAME_SKIP` (3 or 4), lower `INFER_IMGSZ` (320 or 416), or set
+  `CAMERA_WIDTH` and `CAMERA_HEIGHT` lower in `config.py`.
 - **False phone detections**: raise `CONF_THRESHOLD` or `PHONE_TRIGGER_SEC`.
 - Use only `opencv-python` (not `opencv-python-headless`), since the app needs GUI windows.

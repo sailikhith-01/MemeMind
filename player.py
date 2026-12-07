@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import random
 import importlib
+import math
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import cv2  
 import numpy as np 
@@ -61,6 +62,30 @@ def pick_meme(state: str) -> Optional[Path]:
     return chosen
 
 
+def pick_priority_meme(state: str, priority: int) -> Optional[Path]:
+    """Return a numbered sequence clip, matching filename case-insensitively."""
+    folder, filenames = {
+        config.STATE_PHONE: (config.PHONE_DIR, config.PHONE_MEME_FILES),
+        config.STATE_INTRUDER: (config.INTRUDER_DIR, config.INTRUDER_MEME_FILES),
+    }.get(state, (None, ()))
+    if folder is None or priority < 1 or priority > len(filenames):
+        return None
+
+    expected_stem = Path(filenames[priority - 1]).stem.casefold()
+    if not folder.is_dir():
+        return None
+    return next(
+        (
+            path
+            for path in sorted(folder.iterdir())
+            if path.is_file()
+            and path.suffix.casefold() == ".mp4"
+            and path.stem.casefold() == expected_stem
+        ),
+        None,
+    )
+
+
 class MemePlayer:
     """Non-blocking meme player. Call `play()` to start and `pump()` every main-loop tick."""
 
@@ -68,6 +93,9 @@ class MemePlayer:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._resource_lock = threading.Lock()
+        self._audio_player: Optional[Any] = None
+        self._video_cap: Optional[cv2.VideoCapture] = None
         self._frame: Optional[np.ndarray] = None
         self._done = False
         self._active = False          # touched only from the main thread
@@ -82,7 +110,8 @@ class MemePlayer:
     # ------------------------------------------------------------------ #
     @property
     def is_playing(self) -> bool:
-        return self._active
+        with self._lock:
+            return self._active and not self._done
 
     def play(self, state: str, path: Optional[Path], manual: bool = False) -> bool:
         """Start a clip. Returns False (and does nothing) if one is already playing."""
@@ -118,18 +147,22 @@ class MemePlayer:
             frame = self._frame
             self._frame = None
             done = self._done
+        if done:
+            return self._finish()
         if frame is not None:
             self._show(frame)
             return None
-        if done:
-            return self._finish()
         return None
 
     def stop(self) -> None:
-        """Abort playback immediately and close only the meme window."""
+        """Abort playback and release both media resources and the popup window."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        self._close_resources()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._close_resources()
         self._close_window()
         self._active = False
 
@@ -155,16 +188,37 @@ class MemePlayer:
                 pass  # backend without topmost support
 
     def _close_window(self) -> None:
-        if self._window_open:
+        try:
+            cv2.destroyWindow(config.MEME_WINDOW_NAME)
+        except cv2.error:
+            pass
+        try:
+            cv2.waitKey(1)
+        except cv2.error:
+            pass
+        self._window_open = False
+
+    def _close_resources(self) -> None:
+        with self._resource_lock:
+            player = self._audio_player
+            cap = self._video_cap
+            self._audio_player = None
+            self._video_cap = None
+        if player is not None:
             try:
-                cv2.destroyWindow(config.MEME_WINDOW_NAME)
-            except cv2.error:
-                pass
-            self._window_open = False
+                player.close_player()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[player] audio cleanup error: {exc}")
+        if cap is not None:
+            try:
+                cap.release()
+            except cv2.error as exc:
+                print(f"[player] video cleanup error: {exc}")
 
     def _finish(self) -> Dict[str, object]:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        self._close_resources()
         self._close_window()
         self._active = False
         return {
@@ -219,6 +273,8 @@ class MemePlayer:
                 print(f"[player] ffpyplayer could not open {path.name}: {exc}")
                 return False
 
+        with self._resource_lock:
+            self._audio_player = player
         try:
             player.set_volume(float(config.MEME_VOLUME))
         except Exception:  # noqa: BLE001
@@ -226,10 +282,37 @@ class MemePlayer:
 
         shown = 0
         t0 = time.monotonic()
+        duration_sec = 0.0
+        try:
+            metadata = player.get_metadata()
+            if isinstance(metadata, dict):
+                duration_sec = float(metadata.get("duration", 0.0) or 0.0)
+        except Exception:  # noqa: BLE001 - duration metadata is optional
+            pass
+        if not math.isfinite(duration_sec) or duration_sec <= 0.0:
+            try:
+                cap = cv2.VideoCapture(str(path))
+                try:
+                    fps = cap.get(cv2.CAP_PROP_FPS)
+                    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                    if (
+                        cap.isOpened()
+                        and math.isfinite(fps)
+                        and fps > 0.0
+                        and math.isfinite(frame_count)
+                        and frame_count > 0.0
+                    ):
+                        duration_sec = frame_count / fps
+                finally:
+                    cap.release()
+            except cv2.error as exc:
+                print(f"[player] duration metadata unavailable for {path.name}: {exc}")
         try:
             while not stop.is_set():
                 elapsed = time.monotonic() - t0
-                if elapsed > config.MEME_MAX_SEC:
+                if elapsed >= config.MEME_MAX_SEC:
+                    break
+                if duration_sec > 0.0 and elapsed >= duration_sec:
                     break
                 frame, val = player.get_frame()
                 if val == "eof":
@@ -242,7 +325,16 @@ class MemePlayer:
                 img, _pts = frame
                 # val = seconds until this frame is due on the audio clock
                 if isinstance(val, (int, float)) and val > 0:
-                    stop.wait(min(float(val), 1.0))
+                    remaining = config.MEME_MAX_SEC - (time.monotonic() - t0)
+                    if duration_sec > 0.0:
+                        remaining = min(
+                            remaining, duration_sec - (time.monotonic() - t0)
+                        )
+                    stop.wait(max(0.0, min(float(val), 1.0, remaining)))
+                if stop.is_set() or (
+                    duration_sec > 0.0 and time.monotonic() - t0 >= duration_sec
+                ):
+                    break
                 w, h = (int(v) for v in img.get_size())
                 buf = np.frombuffer(img.to_bytearray()[0], dtype=np.uint8)
                 if buf.size != w * h * 3:
@@ -250,29 +342,33 @@ class MemePlayer:
                 self._publish(cv2.cvtColor(buf.reshape(h, w, 3), cv2.COLOR_RGB2BGR))
                 shown += 1
         finally:
-            try:
-                player.close_player()
-            except Exception:  # noqa: BLE001
-                pass
+            self._close_resources()
         return shown > 0
 
     def _run_opencv(self, path: Path, stop: threading.Event) -> bool:
         """Video-only fallback, paced against the wall clock using the clip's FPS.
         Late frames are dropped so playback duration stays correct."""
         cap = cv2.VideoCapture(str(path))
+        with self._resource_lock:
+            self._video_cap = cap
         if not cap.isOpened():
-            cap.release()
+            self._close_resources()
             return False
         fps = cap.get(cv2.CAP_PROP_FPS)
         if not fps or fps != fps or fps < 1.0:
             fps = 30.0
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        duration_sec = frame_count / fps if frame_count > 0 else 0.0
         frame_dur = 1.0 / fps
         t0 = time.perf_counter()
         idx = 0
         shown = 0
         try:
             while not stop.is_set():
-                if time.perf_counter() - t0 > config.MEME_MAX_SEC:
+                elapsed = time.perf_counter() - t0
+                if elapsed >= config.MEME_MAX_SEC:
+                    break
+                if duration_sec > 0.0 and elapsed >= duration_sec:
                     break
                 ok, frame = cap.read()
                 if not ok:
@@ -284,10 +380,16 @@ class MemePlayer:
                     continue  # running late: drop this frame
                 if due > now:
                     stop.wait(due - now)
+                if stop.is_set() or (
+                    duration_sec > 0.0 and time.perf_counter() - t0 >= duration_sec
+                ):
+                    break
                 self._publish(frame)
                 shown += 1
+                if frame_count > 0 and idx - 1 >= frame_count - 1:
+                    break
         finally:
-            cap.release()
+            self._close_resources()
         return shown > 0
 
     def _run_card(self, state: str, stop: threading.Event) -> None:
