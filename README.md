@@ -1,17 +1,29 @@
 # MemeMind
 
-A local Python + OpenCV app that watches your desk through the webcam and, when you get
-distracted, pops up a short `.mp4` meme (with synced audio) on top of whatever you are doing.
+A local desktop app that watches your desk through the webcam and plays a short `.mp4` meme
+(with synced audio) when it detects a distraction.
 
 - **Phone distraction**: a phone inside your desk zone for 2 seconds triggers a clip from `assets/phone/`.
 - **Intruder alert**: a second person inside your desk zone for 1.5 seconds triggers a clip from `assets/intruder/`.
 - People walking past **outside** the Desk ROI are ignored.
 - Every triggered event is appended to `logs/distractions.csv`.
 
+## Tech Stack
+
+| Area | Technology |
+|---|---|
+| Language | Python 3.9+ |
+| Computer vision | OpenCV |
+| Object detection | Ultralytics YOLO (`yolo26s.pt` with `yolov8s.pt` fallback) |
+| Numerical processing | NumPy |
+| Media playback | ffpyplayer for synced audio/video; OpenCV and the system `ffplay` executable are fallbacks |
+| Event storage | CSV logging with Python's standard library |
+| User interface | OpenCV desktop windows and keyboard controls |
+
 ## Project layout
 
 ```text
-study-guard/
+MemeMind/
 ├── requirements.txt
 ├── config.py        # all tunable settings
 ├── player.py        # synced video + audio meme popup
@@ -104,7 +116,7 @@ the ROI to count.
 | `INTRUDER_TRIGGER_SEC` | `1.5` | Seconds an extra person must be present before firing |
 | `INTRUDER_AREA_RATIO` | `1.45` | Lone-person box expansion ratio for merged-intruder detection |
 | `BASELINE_CALIBRATION_SEC` | `2.0` | Solo-person calibration duration |
-| `COOLDOWN_SEC` | `8.0` | Minimum gap after a meme ends |
+| `COOLDOWN_SEC` | `4.0` | Minimum gap after a meme ends |
 | `INTRUDER_MIN_PERSONS` | `2` | People inside the ROI that count as an intruder |
 | `PHONE_REQUIRES_PERSON` | `True` | Ignore phones lying on an empty desk |
 | `MEME_MAX_WIDTH` | `720` | Meme clips are downscaled to this width |
